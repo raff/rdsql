@@ -268,7 +268,7 @@ func (c *Client) PingContext(ctx context.Context) (err error) {
 
 		errstring := err.Error()
 
-		if !(strings.Contains(errstring, "BadRequestException") || strings.Contains(errstring, "StatementTimeoutException") || strings.Contains(errstring, "DatabaseResumingException")) {
+		if !(strings.Contains(errstring, "BadRequestException") || strings.Contains(errstring, "StatementTimeoutException") || strings.Contains(errstring, "DatabaseResumingException") || strings.Contains(errstring, "MaxAttemptsError")) {
 			break
 		}
 
