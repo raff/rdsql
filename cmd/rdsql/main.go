@@ -552,6 +552,27 @@ use       (\u) Use specified database
 verbose   (\v) Enable/disable verbose mode
 `
 
+// parseBool is strconv.ParseBool that also accepts yes/no, y/n and on/off.
+func parseBool(s string) (bool, error) {
+	switch strings.ToLower(s) {
+	case "yes", "y", "on":
+		return true, nil
+	case "no", "n", "off":
+		return false, nil
+	}
+
+	return strconv.ParseBool(s)
+}
+
+// parseDuration is time.ParseDuration where a number without unit is in seconds.
+func parseDuration(s string) (time.Duration, error) {
+	if _, err := strconv.ParseFloat(s, 64); err == nil {
+		s += "s"
+	}
+
+	return time.ParseDuration(s)
+}
+
 func executeCommand(client *rdsql.Client, cmd string) bool {
 	var c string
 	params := strings.Fields(cmd)
@@ -563,7 +584,7 @@ func executeCommand(client *rdsql.Client, cmd string) bool {
 
 	case strings.HasPrefix(c, `\D`) || strings.HasPrefix(c, `\debug`): // debug [bool]
 		if len(params) > 0 {
-			b, err := strconv.ParseBool(params[0])
+			b, err := parseBool(params[0])
 			if err != nil {
 				fmt.Println("Not boolean:", params[0])
 				return false
@@ -595,7 +616,7 @@ func executeCommand(client *rdsql.Client, cmd string) bool {
 
 	case strings.HasPrefix(c, `\e`): // elapsed [bool]
 		if len(params) > 0 {
-			b, err := strconv.ParseBool(params[0])
+			b, err := parseBool(params[0])
 			if err != nil {
 				fmt.Println("Not boolean:", params[0])
 				return false
@@ -609,7 +630,7 @@ func executeCommand(client *rdsql.Client, cmd string) bool {
 
 	case strings.HasPrefix(c, `\c`): // continue [bool]
 		if len(params) > 0 {
-			if cont, err := strconv.ParseBool(params[0]); err != nil {
+			if cont, err := parseBool(params[0]); err != nil {
 				fmt.Println("Not boolean:", params[0])
 				return false
 			} else {
@@ -623,7 +644,7 @@ func executeCommand(client *rdsql.Client, cmd string) bool {
 
 	case strings.HasPrefix(c, `\t`): // timeout [duration]
 		if len(params) > 0 {
-			if t, err := time.ParseDuration(params[0]); err != nil {
+			if t, err := parseDuration(params[0]); err != nil {
 				fmt.Println("Invalid duration", params[0])
 				return false
 			} else {
@@ -649,7 +670,7 @@ func executeCommand(client *rdsql.Client, cmd string) bool {
 
 	case strings.HasPrefix(c, `\v`): // verbose [bool]
 		if len(params) > 0 {
-			b, err := strconv.ParseBool(params[0])
+			b, err := parseBool(params[0])
 			if err != nil {
 				fmt.Println("Not boolean:", params[0])
 				return false
@@ -702,7 +723,7 @@ func executeCommand(client *rdsql.Client, cmd string) bool {
 
 	case strings.HasPrefix(c, `\s`): // sleep [duration]
 		if len(params) > 0 {
-			stime, err := time.ParseDuration(params[0])
+			stime, err := parseDuration(params[0])
 			if err != nil {
 				fmt.Println("invalid duration", params[0])
 				return false
