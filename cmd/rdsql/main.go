@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -23,6 +24,9 @@ import (
 
 const (
 	stdoutName = "<stdout>"
+
+	// maximum statement size accepted by the database
+	maxLineSize = 64 * 1024
 )
 
 var (
@@ -100,6 +104,12 @@ func init() {
 }
 
 func main() {
+	os.Exit(run())
+}
+
+// run returns the process exit status. It's separate from main so that
+// deferred calls are executed before exiting.
+func run() (status int) {
 	flag.StringVar(&resourceArn, "resource", resourceArn, "resource ARN")
 	flag.StringVar(&secretArn, "secret", secretArn, "resource secret")
 	flag.StringVar(&dbName, "database", dbName, "database")
@@ -161,7 +171,7 @@ func main() {
 
 		if err != nil {
 			log.Println("BEGIN TRANSACTION:", err)
-			return
+			return 1
 		}
 
 		fmt.Println("BEGIN TRANSACTION:", tid)
@@ -172,6 +182,7 @@ func main() {
 
 			if res, err := client.EndTransaction(transactionId, dberr == nil, c); err != nil {
 				log.Println("END TRANSACTION:", err)
+				status = 1
 			} else {
 				log.Println("END TRANSACTION:", res)
 			}
@@ -190,23 +201,29 @@ func main() {
 		if dberr != nil {
 			log.Println(dberr)
 			log.Println("STMT:", stmt)
-			return
+			return 1
 		}
 
 		printResults(res, tformat)
 		return
 	}
 
-	line := liner.NewLiner()
-	defer line.Close()
+	var readLine func(prompt string) (string, error)
+	var line *liner.State
 
-	var inputRedirected bool
+	_, terr := liner.TerminalMode()
+	inputRedirected := terr != nil
 
-	if _, err := liner.TerminalMode(); err != nil {
-		inputRedirected = true
-	}
+	if inputRedirected {
+		// liner splits redirected input lines longer than 4096 bytes,
+		// so read it directly
+		readLine = lineReader(os.Stdin, maxLineSize)
+	} else {
+		line = liner.NewLiner()
+		defer line.Close()
 
-	if !inputRedirected {
+		readLine = line.Prompt
+
 		if f, err := os.Open(historyfile); err == nil {
 			line.ReadHistory(f)
 			f.Close()
@@ -218,50 +235,44 @@ func main() {
 				f.Close()
 			}
 		}()
-	}
 
-	line.SetWordCompleter(func(line string, pos int) (head string, completions []string, tail string) {
-		head = line[:pos]
-		tail = line[pos:]
+		line.SetWordCompleter(func(line string, pos int) (head string, completions []string, tail string) {
+			head = line[:pos]
+			tail = line[pos:]
 
-		i := strings.LastIndex(head, " ")
-		w := head[i+1:]
+			i := strings.LastIndex(head, " ")
+			w := head[i+1:]
 
-		head = strings.TrimSuffix(head, w)
-		w = strings.ToUpper(w)
+			head = strings.TrimSuffix(head, w)
+			w = strings.ToUpper(w)
 
-		for _, n := range keywords {
-			if strings.HasPrefix(n, w) {
-				completions = append(completions, n)
+			for _, n := range keywords {
+				if strings.HasPrefix(n, w) {
+					completions = append(completions, n)
+				}
 			}
-		}
-		return
-	})
+			return
+		})
+	}
 
 	var stmt string
 	var multi bool
-	var script bool
 
 	prompt := map[bool]string{
 		false: "> ",
 		true:  ": ",
 	}
 
-	if _, err := liner.TerminalMode(); err != nil {
-		prompt[false] = ""
-		prompt[true] = ""
-		script = true
-	}
-
 	for {
-		l, err := line.Prompt(prompt[multi])
+		l, err := readLine(prompt[multi])
 		if err != nil {
 			if err == io.EOF {
 				fmt.Println()
 				return
 			}
-			fmt.Println(err)
-			return
+			dberr = err // don't commit a partially executed transaction
+			log.Println(err)
+			return 1
 		}
 
 		if strings.HasPrefix(strings.TrimSpace(l), "--") { // comment
@@ -281,14 +292,24 @@ func main() {
 				if l == "]]]" {
 					multi = false
 				} else {
-					stmt += " " + strings.TrimSpace(l)
+					stmt += "\n" + strings.TrimSpace(l)
 					continue
 				}
 			}
 		} else {
 			l = strings.TrimSpace(l)
-			if strings.HasPrefix(l, `\`) || l == "" {
-				// skip this, commands are never multi-line
+			if l == "" {
+				continue
+			} else if strings.HasPrefix(l, `\`) {
+				// commands are never multi-line and don't affect a pending statement
+				if !inputRedirected {
+					addHistory(line, l)
+				}
+				if !executeCommand(client, l) && inputRedirected {
+					// for scripts, break at first error
+					return 1
+				}
+				continue
 			} else if multi == false {
 				stmt = strings.TrimSuffix(l, delimiter)
 
@@ -297,7 +318,7 @@ func main() {
 					continue
 				}
 			} else {
-				stmt += " " + strings.TrimSuffix(l, delimiter)
+				stmt += "\n" + strings.TrimSuffix(l, delimiter)
 
 				if strings.HasSuffix(l, delimiter) {
 					multi = false
@@ -313,11 +334,14 @@ func main() {
 		}
 
 		if !inputRedirected {
-			line.AppendHistory(stmt)
+			addHistory(line, stmt)
 		}
 
 		if strings.HasPrefix(stmt, `\`) {
-			executeCommand(client, stmt)
+			if !executeCommand(client, stmt) && inputRedirected {
+				// for scripts, break at first error
+				return 1
+			}
 			continue
 		}
 
@@ -333,12 +357,46 @@ func main() {
 			log.Println(dberr)
 			log.Printf("STMT: %q\n", stmt)
 
-			if script { // for scripts, break at first error
-				break
+			if inputRedirected { // for scripts, break at first error
+				return 1
 			}
 		} else {
 			printResults(res, tformat)
 		}
+	}
+}
+
+// addHistory adds a statement to the history, which is line based.
+// Multi-line statements with comments are skipped, since joining their lines
+// would comment out part of the statement when recalled.
+func addHistory(line *liner.State, stmt string) {
+	if strings.Contains(stmt, "\n") {
+		if strings.Contains(stmt, "--") || strings.Contains(stmt, "#") {
+			return
+		}
+
+		stmt = strings.ReplaceAll(stmt, "\n", " ")
+	}
+
+	line.AppendHistory(stmt)
+}
+
+// lineReader returns a function that reads lines of up to maxSize bytes from r.
+// The prompt is ignored.
+func lineReader(r io.Reader, maxSize int) func(string) (string, error) {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(nil, maxSize+len("\r\n"))
+
+	return func(string) (string, error) {
+		if scanner.Scan() {
+			return scanner.Text(), nil
+		}
+
+		if err := scanner.Err(); err != nil {
+			return "", fmt.Errorf("reading input (max line size %v): %w", maxSize, err)
+		}
+
+		return "", io.EOF
 	}
 }
 
@@ -480,31 +538,37 @@ const help = `
 Available commands are:
 
 ?         (\?) Synonym for 'help'
+continue  (\c) Continue/stop after timeout
 debug     (\D) Enable/disable debug mode
 delimiter (\d) Set statement delimiter
-help      (\h) Display this help
+echo      (\E) Echo text
 elapsed   (\e) Enable/disable elapsed time
+format    (\f) Set output format (tabs, table, csv)
+help      (\h) Display this help
+output    (\o) output to file
+sleep     (\s) sleep for specified duration
 timeout   (\t) Set request timeout
-continue  (\c) Continue/stop after timeout
 use       (\u) Use specified database
 verbose   (\v) Enable/disable verbose mode
-format    (\f) Set output format (tabs, table, csv)
-echo      (\E) Echo text
-output    (\o) output to file
 `
 
-func executeCommand(client *rdsql.Client, cmd string) {
+func executeCommand(client *rdsql.Client, cmd string) bool {
 	var c string
 	params := strings.Fields(cmd)
 	c, params = params[0], params[1:]
 
 	switch {
 	case c == `\?` || strings.HasPrefix(c, `\h`): // help
-		fmt.Println(help)
+		fmt.Print(help)
 
-	case strings.HasPrefix(c, `\D`): // debug [bool]
+	case strings.HasPrefix(c, `\D`) || strings.HasPrefix(c, `\debug`): // debug [bool]
 		if len(params) > 0 {
-			debug, _ = strconv.ParseBool(params[0])
+			b, err := strconv.ParseBool(params[0])
+			if err != nil {
+				fmt.Println("Not boolean:", params[0])
+				return false
+			}
+			debug = b
 		}
 		fmt.Println("debug", debug)
 
@@ -517,34 +581,56 @@ func executeCommand(client *rdsql.Client, cmd string) {
 				delimiter = d[0:1]
 			}
 			if silent {
-				return
+				return true
 			}
 		}
 		fmt.Println("delimiter", delimiter)
 
+	case strings.HasPrefix(c, `\E`) || strings.HasPrefix(c, `\echo`): // echo [text]
+		text := strings.TrimPrefix(cmd, c)
+		if len(text) > 0 {
+			text = text[1:] // skip the separator
+		}
+		fmt.Println(text)
+
 	case strings.HasPrefix(c, `\e`): // elapsed [bool]
 		if len(params) > 0 {
-			elapsed, _ = strconv.ParseBool(params[0])
+			b, err := strconv.ParseBool(params[0])
+			if err != nil {
+				fmt.Println("Not boolean:", params[0])
+				return false
+			}
+			elapsed = b
 			if silent {
-				return
+				return true
 			}
 		}
 		fmt.Println("elapsed", elapsed)
 
 	case strings.HasPrefix(c, `\c`): // continue [bool]
 		if len(params) > 0 {
-			client.Continue, _ = strconv.ParseBool(params[0])
+			if cont, err := strconv.ParseBool(params[0]); err != nil {
+				fmt.Println("Not boolean:", params[0])
+				return false
+			} else {
+				client.Continue = cont
+			}
 			if silent {
-				return
+				return true
 			}
 		}
 		fmt.Println("continue", client.Continue)
 
 	case strings.HasPrefix(c, `\t`): // timeout [duration]
 		if len(params) > 0 {
-			client.Timeout, _ = time.ParseDuration(params[0])
+			if t, err := time.ParseDuration(params[0]); err != nil {
+				fmt.Println("Invalid duration", params[0])
+				return false
+			} else {
+				client.Timeout = t
+			}
 			if silent {
-				return
+				return true
 			}
 		}
 		fmt.Println("timeout", client.Timeout)
@@ -556,14 +642,19 @@ func executeCommand(client *rdsql.Client, cmd string) {
 			}
 			client.Database = params[0]
 			if silent {
-				return
+				return true
 			}
 		}
 		fmt.Println("use", client.Database)
 
 	case strings.HasPrefix(c, `\v`): // verbose [bool]
 		if len(params) > 0 {
-			verbose, _ = strconv.ParseBool(params[0])
+			b, err := strconv.ParseBool(params[0])
+			if err != nil {
+				fmt.Println("Not boolean:", params[0])
+				return false
+			}
+			verbose = b
 		}
 		fmt.Println("verbose", verbose)
 
@@ -574,20 +665,14 @@ func executeCommand(client *rdsql.Client, cmd string) {
 				tformat = params[0]
 
 			default:
-				fmt.Println("Invalid output format: %v", params[0])
+				fmt.Printf("Invalid output format: %v\n", params[0])
+				return false
 			}
 			if silent {
-				return
+				return true
 			}
 		}
 		fmt.Println("format", tformat)
-	case strings.HasPrefix(c, `\E`): // echo [text]
-		if len(cmd) > 3 {
-			cmd = cmd[3:]
-		} else {
-			cmd = ""
-		}
-		fmt.Println(cmd)
 
 	case strings.HasPrefix(c, `\o`): // output [file|-]
 		if len(params) > 0 {
@@ -601,6 +686,7 @@ func executeCommand(client *rdsql.Client, cmd string) {
 				outputName = stdoutName
 			} else if f, err := os.Create(params[0]); err != nil {
 				fmt.Println(err)
+				return false
 			} else {
 				if output != os.Stdout {
 					output.Sync()
@@ -614,8 +700,24 @@ func executeCommand(client *rdsql.Client, cmd string) {
 
 		fmt.Println("output", outputName)
 
+	case strings.HasPrefix(c, `\s`): // sleep [duration]
+		if len(params) > 0 {
+			stime, err := time.ParseDuration(params[0])
+			if err != nil {
+				fmt.Println("invalid duration", params[0])
+				return false
+			}
+			if !silent {
+				fmt.Println("sleep", stime)
+			}
+			time.Sleep(stime)
+		}
+
 	default:
-		fmt.Printf("unknown command %v\n", c)
-		fmt.Println(help)
+		fmt.Println("unknown command", c)
+		fmt.Print(help)
+		return false
 	}
+
+	return true
 }
